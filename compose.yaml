@@ -1,0 +1,23 @@
+# Local S3-compatible storage for `zap serve <dir> s3://zap`. See the README.
+# RustFS, because MinIO no longer publishes images on Docker Hub.
+services:
+  s3:
+    image: rustfs/rustfs:1.1.0
+    ports:
+      - "127.0.0.1:${ZAP_S3_PORT:-9000}:9000"
+    environment:
+      RUSTFS_ACCESS_KEY: ${AWS_ACCESS_KEY_ID:?set it in .env, see the README}
+      RUSTFS_SECRET_KEY: ${AWS_SECRET_ACCESS_KEY:?set it in .env, see the README}
+    volumes:
+      - s3:/data
+    healthcheck:
+      # Also creates the bucket, so "healthy" means zap can use it.
+      test: >-
+        s3() { curl -sf -o /dev/null --aws-sigv4 aws:amz:us-east-1:s3 -u "$$RUSTFS_ACCESS_KEY:$$RUSTFS_SECRET_KEY" "$$@" http://127.0.0.1:9000/zap; };
+        s3 -I || s3 -X PUT
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  s3:

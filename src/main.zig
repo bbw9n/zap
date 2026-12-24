@@ -286,9 +286,19 @@ fn sameLines(env: Env) !void {
     report(r);
     say("  the server can't pick between the two edits, so it returns the conflict to agent-d", .{});
 
-    say("  agent-d syncs to main, resolves, and lands again:", .{});
+    say("  agent-d syncs to main, which marks both versions in the file:", .{});
     try d.sync(mainHead(env));
-    try edit(env.gpa, &d, "svc/router/handler.go", "with retries.", "with retries and tracing.");
+    const path = "svc/router/handler.go";
+    const text = (try d.read(path)).?;
+    const from = std.mem.indexOf(u8, text, "<<<<<<<").?;
+    const to = std.mem.indexOfScalarPos(u8, text, std.mem.indexOf(u8, text, ">>>>>>>").?, '\n').? + 1;
+    const marked = try env.gpa.dupe(u8, text[from..to]);
+    defer env.gpa.free(marked);
+    var it = std.mem.splitScalar(u8, marked[0 .. marked.len - 1], '\n');
+    while (it.next()) |line| say("    {s}", .{line});
+    say("  it writes the combined line, marks the file resolved, and lands again:", .{});
+    try edit(env.gpa, &d, path, marked, "// Handler forwards requests to the backend, with retries and tracing.\n");
+    try d.resolve(path);
     _ = try d.commit("Document tracing");
     report(try d.land("main"));
 }
@@ -494,4 +504,3 @@ fn checkouts(env: Env) !void {
         say("    layout took {d} tree requests; reading one file took {d} more", .{ trees_only, job.object_requests - trees_only });
     }
 }
-

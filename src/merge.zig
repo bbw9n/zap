@@ -35,6 +35,9 @@ fn sameLines(x: []const []const u8, y: []const []const u8) bool {
 /// regions combine. Edits to overlapping regions are a conflict unless both
 /// sides made exactly the same edit.
 pub fn merge3(gpa: Allocator, base_text: []const u8, ours_text: []const u8, theirs_text: []const u8) !Result {
+    if (trivial(base_text, ours_text, theirs_text)) |text| return .{ .clean = try gpa.dupe(u8, text) };
+    if (isBinary(base_text) or isBinary(ours_text) or isBinary(theirs_text))
+        return .{ .conflict = .{ .base_start = 0, .base_end = 0 } };
     const base = try textdiff.splitLines(gpa, base_text);
     defer gpa.free(base);
     const ours = try textdiff.splitLines(gpa, ours_text);
@@ -90,7 +93,94 @@ pub fn merge3(gpa: Allocator, base_text: []const u8, ours_text: []const u8, thei
         }
     }
     try out.appendSlice(gpa, base[cursor..]);
-    return .{ .clean = try textdiff.joinLines(gpa, out.items) };
+    var bytes = try textdiff.joinLines(gpa, out.items);
+    if (bytes.len > 0 and !finalNewline(base_text, ours_text, theirs_text)) {
+        errdefer gpa.free(bytes);
+        bytes = try gpa.realloc(bytes, bytes.len - 1);
+    }
+    return .{ .clean = bytes };
+}
+
+/// The answer when at most one side changed, or both made the same change.
+fn trivial(base: []const u8, ours: []const u8, theirs: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, ours, theirs) or std.mem.eql(u8, base, theirs)) return ours;
+    if (std.mem.eql(u8, base, ours)) return theirs;
+    return null;
+}
+
+pub fn isBinary(text: []const u8) bool {
+    return std.mem.indexOfScalar(u8, text, 0) != null;
+}
+
+/// Lines don't carry their '\n', so whether the last one had it is merged separately.
+fn finalNewline(base: []const u8, ours: []const u8, theirs: []const u8) bool {
+    const o = std.mem.endsWith(u8, ours, "\n");
+    return if (o != std.mem.endsWith(u8, base, "\n")) o else std.mem.endsWith(u8, theirs, "\n");
+}
+
+/// Merge for a person or agent to finish: overlapping edits keep both sides
+/// between conflict markers. Only call this after `merge3` reported a conflict.
+/// Text only.
+pub fn mergeMarked(gpa: Allocator, base_text: []const u8, ours_text: []const u8, theirs_text: []const u8) ![]u8 {
+    const base = try textdiff.splitLines(gpa, base_text);
+    defer gpa.free(base);
+    const ours = try textdiff.splitLines(gpa, ours_text);
+    defer gpa.free(ours);
+    const theirs = try textdiff.splitLines(gpa, theirs_text);
+    defer gpa.free(theirs);
+    const ho = try textdiff.hunks(gpa, base, ours);
+    defer gpa.free(ho);
+    const ht = try textdiff.hunks(gpa, base, theirs);
+    defer gpa.free(ht);
+
+    var out: std.ArrayList([]const u8) = .empty;
+    defer out.deinit(gpa);
+    var cursor: usize = 0;
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < ho.len or j < ht.len) {
+        const from_ours = j >= ht.len or (i < ho.len and
+            (ho[i].a_start < ht[j].a_start or (ho[i].a_start == ht[j].a_start and ho[i].a_end <= ht[j].a_end)));
+        // Grow the region until no hunk on either side overlaps it.
+        var region = if (from_ours) ho[i] else ht[j];
+        const oi = i;
+        const tj = j;
+        while (true) {
+            const h = if (i < ho.len and overlaps(region, ho[i])) blk: {
+                i += 1;
+                break :blk ho[i - 1];
+            } else if (j < ht.len and overlaps(region, ht[j])) blk: {
+                j += 1;
+                break :blk ht[j - 1];
+            } else break;
+            region.a_start = @min(region.a_start, h.a_start);
+            region.a_end = @max(region.a_end, h.a_end);
+        }
+        try out.appendSlice(gpa, base[cursor..region.a_start]);
+        cursor = region.a_end;
+        const o = side(ours, ho[oi..i], region);
+        const t = side(theirs, ht[tj..j], region);
+        if (tj == j or (oi != i and sameLines(o, t))) {
+            try out.appendSlice(gpa, o);
+        } else if (oi == i) {
+            try out.appendSlice(gpa, t);
+        } else {
+            try out.append(gpa, "<<<<<<< main");
+            try out.appendSlice(gpa, o);
+            try out.append(gpa, "=======");
+            try out.appendSlice(gpa, t);
+            try out.append(gpa, ">>>>>>> yours");
+        }
+    }
+    try out.appendSlice(gpa, base[cursor..]);
+    return textdiff.joinLines(gpa, out.items);
+}
+
+/// One side's version of a base region that covers exactly `hs`.
+fn side(lines: []const []const u8, hs: []const Hunk, region: Hunk) []const []const u8 {
+    if (hs.len == 0) return &.{};
+    const last = hs[hs.len - 1];
+    return lines[hs[0].b_start - (hs[0].a_start - region.a_start) .. last.b_end + (region.a_end - last.a_end)];
 }
 
 test "disjoint edits merge cleanly" {
@@ -111,4 +201,24 @@ test "overlapping edits conflict, identical edits don't" {
 
     const ins = try merge3(gpa, "1\n2\n", "1\n2\na\n", "1\n2\nb\n");
     try std.testing.expect(ins == .conflict);
+}
+
+test "marked merge keeps clean edits and both sides of a conflict" {
+    const gpa = std.testing.allocator;
+    // Their one edit of lines 2-4 spans two separate edits of ours; line 6 merges cleanly.
+    const m = try mergeMarked(gpa, "1\n2\n3\n4\n5\n6\n", "1\nA\n3\nB\n5\n6\n", "1\nX\nY\nZ\n5\nsix\n");
+    defer gpa.free(m);
+    try std.testing.expectEqualStrings("1\n<<<<<<< main\nA\n3\nB\n=======\nX\nY\nZ\n>>>>>>> yours\n5\nsix\n", m);
+
+    const ins = try mergeMarked(gpa, "1\n", "1\na\n", "1\nb\n");
+    defer gpa.free(ins);
+    try std.testing.expectEqualStrings("1\n<<<<<<< main\na\n=======\nb\n>>>>>>> yours\n", ins);
+}
+
+test "binary files conflict and a missing final newline survives" {
+    const gpa = std.testing.allocator;
+    try std.testing.expect(try merge3(gpa, "a\x00\nb\n", "A\x00\nb\n", "a\x00\nB\n") == .conflict);
+    const r = try merge3(gpa, "1\n2\n3", "ONE\n2\n3", "1\n2\nTHREE");
+    defer gpa.free(r.clean);
+    try std.testing.expectEqualStrings("ONE\n2\nTHREE", r.clean);
 }

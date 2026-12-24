@@ -13,6 +13,7 @@ const Hash = hash.Hash;
 const changeset = @import("changeset.zig");
 const Changeset = changeset.Changeset;
 const Change = changeset.Change;
+const Disk = @import("persist.zig").Disk;
 
 pub const MetaStore = struct {
     /// Thread-safe allocator whose memory lives as long as the store.
@@ -30,11 +31,13 @@ pub const MetaStore = struct {
     pub const Appended = struct { cs: *const Changeset, new: bool };
 
     /// Append to the write-ahead log. Idempotent: the same id returns the existing entry.
-    pub fn append(self: *MetaStore, cs: Changeset) !Appended {
+    /// The entry reaches `disk` before anyone can see it; null if it is there already.
+    pub fn append(self: *MetaStore, cs: Changeset, disk: ?*Disk) !Appended {
         const a = self.arena;
         self.log_mutex.lock();
         defer self.log_mutex.unlock();
         if (self.by_id.get(cs.id)) |existing| return .{ .cs = existing, .new = false };
+        if (disk) |d| try d.append(.{ .changeset = cs });
 
         const changes = try a.alloc(Change, cs.changes.len);
         for (cs.changes, changes) |src, *dst| {
@@ -71,10 +74,16 @@ pub const MetaStore = struct {
         return self.refs.get(name);
     }
 
+    pub fn hasRefs(self: *MetaStore) bool {
+        self.ref_mutex.lock();
+        defer self.ref_mutex.unlock();
+        return self.refs.count() > 0;
+    }
+
     /// Point `name` at `new` only if it still points at `expected`
     /// (null means the ref must not exist yet). Returns false when someone
     /// else moved the ref first.
-    pub fn casRef(self: *MetaStore, name: []const u8, expected: ?Hash, new: Hash) !bool {
+    pub fn casRef(self: *MetaStore, name: []const u8, expected: ?Hash, new: Hash, disk: ?*Disk) !bool {
         self.ref_mutex.lock();
         defer self.ref_mutex.unlock();
         const current = self.refs.get(name);
@@ -82,6 +91,7 @@ pub const MetaStore = struct {
             _ = self.cas_failed.fetchAdd(1, .monotonic);
             return false;
         }
+        if (disk) |d| try d.append(.{ .ref = .{ .name = name, .id = new } });
         if (self.refs.getPtr(name)) |slot| {
             slot.* = new;
         } else {
@@ -98,9 +108,9 @@ test "compare-and-swap only succeeds from the expected value" {
     var meta: MetaStore = .{ .arena = arena.allocator() };
     const a = hash.of(.changeset, "a");
     const b = hash.of(.changeset, "b");
-    try std.testing.expect(try meta.casRef("main", null, a));
-    try std.testing.expect(!try meta.casRef("main", null, b));
-    try std.testing.expect(try meta.casRef("main", a, b));
-    try std.testing.expect(!try meta.casRef("main", a, b));
+    try std.testing.expect(try meta.casRef("main", null, a, null));
+    try std.testing.expect(!try meta.casRef("main", null, b, null));
+    try std.testing.expect(try meta.casRef("main", a, b, null));
+    try std.testing.expect(!try meta.casRef("main", a, b, null));
     try std.testing.expect(hash.eql(meta.readRef("main").?, b));
 }

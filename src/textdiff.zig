@@ -40,6 +40,31 @@ pub fn joinLines(gpa: Allocator, lines: []const []const u8) ![]u8 {
 
 /// Edit script turning `a` into `b`.
 pub fn diffLines(gpa: Allocator, a: []const []const u8, b: []const []const u8) ![]EditKind {
+    const short = @min(a.len, b.len);
+    var pre: usize = 0;
+    while (pre < short and std.mem.eql(u8, a[pre], b[pre])) pre += 1;
+    var post: usize = 0;
+    while (post < short - pre and std.mem.eql(u8, a[a.len - 1 - post], b[b.len - 1 - post])) post += 1;
+
+    var edits: std.ArrayList(EditKind) = .empty;
+    errdefer edits.deinit(gpa);
+    try edits.appendNTimes(gpa, .equal, pre);
+    try lcs(gpa, &edits, a[pre .. a.len - post], b[pre .. b.len - post]);
+    try edits.appendNTimes(gpa, .equal, post);
+    return edits.toOwnedSlice(gpa);
+}
+
+/// 256 MiB of table at 4 bytes per cell.
+const max_cells = 64 << 20;
+
+fn lcs(gpa: Allocator, edits: *std.ArrayList(EditKind), a: []const []const u8, b: []const []const u8) !void {
+    // ponytail: past this size the changed region is one big replacement (more
+    // conflicts, never a wrong merge); use Myers' diff if that comes up.
+    if ((a.len + 1) *| (b.len + 1) > max_cells) {
+        try edits.appendNTimes(gpa, .delete, a.len);
+        try edits.appendNTimes(gpa, .insert, b.len);
+        return;
+    }
     const n = a.len;
     const m = b.len;
     const w = m + 1;
@@ -60,8 +85,6 @@ pub fn diffLines(gpa: Allocator, a: []const []const u8, b: []const []const u8) !
         }
     }
 
-    var edits: std.ArrayList(EditKind) = .empty;
-    errdefer edits.deinit(gpa);
     i = 0;
     var j: usize = 0;
     while (i < n or j < m) {
@@ -77,7 +100,6 @@ pub fn diffLines(gpa: Allocator, a: []const []const u8, b: []const []const u8) !
             j += 1;
         }
     }
-    return edits.toOwnedSlice(gpa);
 }
 
 pub fn hunks(gpa: Allocator, a: []const []const u8, b: []const []const u8) ![]Hunk {

@@ -18,6 +18,8 @@ const MetaStore = @import("meta.zig").MetaStore;
 const Table = @import("derived.zig").Table;
 const textdiff = @import("textdiff.zig");
 const merge = @import("merge.zig");
+const persist = @import("persist.zig");
+const Disk = persist.Disk;
 const ObjectSource = @import("cache.zig").ObjectSource;
 
 pub const max_skip = 32;
@@ -37,7 +39,15 @@ pub const CommitRequest = struct {
     changes: []const Change,
 };
 
-pub const ConflictKind = enum { content, modify_delete, delete_modify };
+pub const ConflictKind = enum {
+    content,
+    /// The change edits a file that is gone from the ref.
+    modify_delete,
+    /// The change deletes a file that was edited on the ref.
+    delete_modify,
+    /// A file on one side is a directory on the other.
+    file_directory,
+};
 
 pub const ConflictInfo = struct {
     path: []const u8,
@@ -112,6 +122,11 @@ pub const Server = struct {
     index_mutex: Mutex = .{},
     path_index: std.StringHashMapUnmanaged(std.ArrayList(Hash)) = .empty,
 
+    disk: ?*Disk = null,
+    /// Held across each log write and each catch-up when the log is shared,
+    /// so a ref is never compared against a state that is missing entries.
+    shared_mutex: Mutex = .{},
+
     rebases: std.atomic.Value(u64) = .init(0),
     clean_merges: std.atomic.Value(u64) = .init(0),
     conflicts: std.atomic.Value(u64) = .init(0),
@@ -127,6 +142,80 @@ pub const Server = struct {
         self.store = .{ .arena = self.arena_state.allocator() };
         self.meta = .{ .arena = self.arena_state.allocator() };
         return self;
+    }
+
+    /// A server backed by a data directory. Loads the log, then writes every
+    /// new file version, changeset and ref move through to disk. `disk` is
+    /// filled in here and must outlive the server; the caller closes it.
+    /// With a bucket, any number of servers can work on the same repository.
+    pub fn open(backing: Allocator, io: std.Io, dir: std.Io.Dir, disk: *Disk, bucket: ?persist.Bucket) !*Server {
+        var scratch = std.heap.ArenaAllocator.init(backing);
+        defer scratch.deinit();
+        disk.*, const records = try Disk.open(io, dir, scratch.allocator());
+        errdefer disk.close();
+        if (bucket) |b| try disk.attach(b, records);
+        const self = try create(backing);
+        errdefer self.destroy();
+        for (records) |r| try self.replayRecord(r);
+        self.store.disk = disk;
+        self.disk = disk;
+        try self.refresh();
+        self.meta.cas_ok.store(0, .monotonic);
+        return self;
+    }
+
+    fn replayRecord(self: *Server, record: persist.Record) !void {
+        switch (record) {
+            .changeset => |cs| {
+                const appended = try self.meta.append(cs, null);
+                if (appended.new) try self.indexPaths(appended.cs);
+            },
+            .ref => |ref| if (!try self.meta.casRef(ref.name, self.meta.readRef(ref.name), ref.id, null)) unreachable,
+        }
+    }
+
+    /// Catch up with what other servers wrote to a shared log.
+    // ponytail: a bucket request per call, one at a time; let waiting callers share one if reads queue up.
+    pub fn refresh(self: *Server) !void {
+        if (!self.isShared()) return;
+        self.shared_mutex.lock();
+        defer self.shared_mutex.unlock();
+        try self.catchUp();
+    }
+
+    fn isShared(self: *Server) bool {
+        return if (self.disk) |d| d.bucket != null else false;
+    }
+
+    fn catchUp(self: *Server) !void {
+        var scratch = std.heap.ArenaAllocator.init(self.backing);
+        defer scratch.deinit();
+        while (try self.disk.?.next(scratch.allocator())) |record| {
+            try self.replayRecord(record);
+            _ = scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        }
+    }
+
+    fn appendLog(self: *Server, cs: Changeset) !MetaStore.Appended {
+        const shared = self.isShared();
+        if (shared) self.shared_mutex.lock();
+        defer if (shared) self.shared_mutex.unlock();
+        while (true) return self.meta.append(cs, self.disk) catch |err| {
+            if (err != error.Behind) return err;
+            try self.catchUp();
+            continue;
+        };
+    }
+
+    fn casRef(self: *Server, ref: []const u8, expected: ?Hash, new: Hash) !bool {
+        const shared = self.isShared();
+        if (shared) self.shared_mutex.lock();
+        defer if (shared) self.shared_mutex.unlock();
+        while (true) return self.meta.casRef(ref, expected, new, self.disk) catch |err| {
+            if (err != error.Behind) return err;
+            try self.catchUp();
+            continue;
+        };
     }
 
     pub fn destroy(self: *Server) void {
@@ -168,7 +257,8 @@ pub const Server = struct {
         }
         for (req.changes) |c| {
             if (c.blob) |b| {
-                if (!self.store.contains(b)) return error.MissingBlob;
+                const obj = (try self.store.get(b)) orelse return error.MissingBlob;
+                if (obj.kind != .blob) return error.MissingBlob;
             }
             const present = if (req.parent) |p| (try self.fileBlob(p, c.path)) != null else false;
             switch (c.op) {
@@ -183,16 +273,20 @@ pub const Server = struct {
             break :blk parent_buf[0..1];
         } else &.{};
         const id = try changeset.computeId(self.backing, parents, req.author, req.message, req.changes);
-        const appended = try self.meta.append(.{
+        const cs: Changeset = .{
             .id = id,
             .parents = parents,
             .author = req.author,
             .message = req.message,
             .changes = req.changes,
-        });
+        };
+        // Build the tree first: a change that has no valid tree must not reach the log.
+        if (req.parent) |p| _ = try self.rootTree(p);
+        const root = try self.computeRoot(&cs);
+        const appended = try self.appendLog(cs);
         if (!appended.new) return id;
 
-        _ = try self.rootTree(id);
+        try self.roots.put(self.perm(), id, root);
         _ = try self.graphNode(id);
         try self.indexPaths(appended.cs);
         return id;
@@ -338,7 +432,23 @@ pub const Server = struct {
     /// Read a file at a revision, server side. No checkout involved.
     pub fn readFile(self: *Server, at: Hash, path: []const u8) !?[]const u8 {
         const b = (try self.fileBlob(at, path)) orelse return null;
-        return self.store.get(b).?.bytes;
+        return try self.blobBytes(b);
+    }
+
+    fn blobBytes(self: *Server, h: Hash) ![]const u8 {
+        return ((try self.store.get(h)) orelse return error.MissingObject).bytes;
+    }
+
+    /// Up to `limit` changesets from `at` back along first parents, newest first.
+    pub fn log(self: *Server, gpa: Allocator, at: Hash, limit: u32) ![]Changeset {
+        var out: std.ArrayList(Changeset) = .empty;
+        errdefer out.deinit(gpa);
+        var cur: ?Hash = at;
+        while (cur) |id| : (cur = out.items[out.items.len - 1].firstParent()) {
+            if (out.items.len >= limit) break;
+            try out.append(gpa, (self.meta.get(id) orelse return error.UnknownChangeset).*);
+        }
+        return out.toOwnedSlice(gpa);
     }
 
     /// Unified diff of every file that differs between two revisions.
@@ -354,8 +464,8 @@ pub const Server = struct {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         for (deltas.items) |d| {
-            const before: []const u8 = if (d.before) |h| self.store.get(h).?.bytes else "";
-            const after: []const u8 = if (d.after) |h| self.store.get(h).?.bytes else "";
+            const before: []const u8 = if (d.before) |h| try self.blobBytes(h) else "";
+            const after: []const u8 = if (d.after) |h| try self.blobBytes(h) else "";
             try textdiff.unified(gpa, &out, d.path, d.before != null, d.after != null, before, after);
         }
         return out.toOwnedSlice(gpa);
@@ -414,7 +524,7 @@ pub const Server = struct {
             var next: std.ArrayList(BlameLine) = .empty;
             defer next.deinit(self.backing);
             if (change.blob) |b| {
-                const new_lines = try textdiff.splitLines(self.backing, self.store.get(b).?.bytes);
+                const new_lines = try textdiff.splitLines(self.backing, try self.blobBytes(b));
                 defer self.backing.free(new_lines);
                 const old_lines = try self.backing.alloc([]const u8, cur.len);
                 defer self.backing.free(old_lines);
@@ -473,30 +583,46 @@ pub const Server = struct {
 
     // ----------------------------------------------------------------- landing
 
-    /// Land a changeset on `ref`.
+    /// Land a changeset on `ref`, together with any parents that haven't landed.
     ///
     /// The only contended step is a compare-and-swap on the ref row. If the
-    /// ref moved since the change was written, the server rebases the change
+    /// ref moved since the changes were written, the server rebases them
     /// onto the new head (merging file contents only where both sides touched
     /// the same path) and tries the swap again. There is no merge-queue lock.
+    /// The ref moves once, so either the whole stack lands or none of it does.
     pub fn land(self: *Server, ref: []const u8, cs_id: Hash) !LandResult {
         var candidate = cs_id;
+        // Where the ref has to be for a plain fast-forward.
+        var base: ?Hash = (self.meta.get(cs_id) orelse return error.UnknownChangeset).firstParent();
+        if (self.meta.readRef(ref)) |h| {
+            base = try self.mergeBase(candidate, h);
+        } else if (base != null and self.meta.hasRefs()) {
+            return error.RefMissing; // More likely a typo than a new branch.
+        } else base = null;
+
         var attempts: u32 = 0;
         while (attempts < 1000) {
             attempts += 1;
-            const cand = self.meta.get(candidate) orelse return error.UnknownChangeset;
-            // Swap the ref only if it still points at the change's parent.
-            if (try self.meta.casRef(ref, cand.firstParent(), candidate)) {
-                return .{ .landed = .{ .id = candidate, .attempts = attempts, .rebased = !hash.eql(candidate, cs_id) } };
+            const rebased = !hash.eql(candidate, cs_id);
+            if (hash.optEql(base, candidate)) {
+                return .{ .landed = .{ .id = candidate, .attempts = attempts, .rebased = rebased } }; // Already there.
             }
-            // The ref moved since this change was written: rebase and retry.
+            if (try self.casRef(ref, base, candidate)) {
+                return .{ .landed = .{ .id = candidate, .attempts = attempts, .rebased = rebased } };
+            }
+            // The ref moved since the changes were written: rebase and retry.
             const h = self.meta.readRef(ref) orelse return error.RefMissing;
-            if (try self.isAncestor(candidate, h)) {
-                return .{ .landed = .{ .id = candidate, .attempts = attempts, .rebased = false } };
-            }
-            switch (try self.rebaseOnto(candidate, h)) {
-                .ok => |id| candidate = id,
-                .conflict => |c| return .{ .conflict = c },
+            base = try self.mergeBase(candidate, h);
+            if (hash.optEql(base, candidate)) continue;
+            switch (try self.rebaseOnto(candidate, base, h)) {
+                .ok => |id| {
+                    candidate = id;
+                    base = h;
+                },
+                .conflict => |c| {
+                    _ = self.conflicts.fetchAdd(1, .monotonic);
+                    return .{ .conflict = c };
+                },
             }
         }
         return error.TooMuchContention;
@@ -504,94 +630,114 @@ pub const Server = struct {
 
     /// Paths changed by changesets after `base`, up to and including `head`.
     /// Computed from changeset metadata only; no file contents are read.
-    fn changedSince(self: *Server, base: Hash, head: Hash) !std.StringHashMapUnmanaged(void) {
-        var set: std.StringHashMapUnmanaged(void) = .empty;
-        errdefer set.deinit(self.backing);
+    /// A path appears once per changeset that touched it.
+    pub fn changedSince(self: *Server, gpa: Allocator, base: ?Hash, head: Hash) ![][]const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer out.deinit(gpa);
         var cur = head;
-        while (!hash.eql(cur, base)) {
-            const cs = self.meta.get(cur).?;
-            for (cs.changes) |c| try set.put(self.backing, c.path, {});
-            cur = cs.firstParent() orelse return error.NotAncestor;
+        while (!hash.optEql(base, cur)) {
+            const cs = self.meta.get(cur) orelse return error.UnknownChangeset;
+            for (cs.changes) |c| try out.append(gpa, c.path);
+            cur = cs.firstParent() orelse if (base == null) break else return error.NotAncestor;
         }
-        return set;
+        return out.toOwnedSlice(gpa);
     }
 
-    fn rebaseOnto(self: *Server, cand_id: Hash, onto: Hash) !RebaseResult {
-        const cand = self.meta.get(cand_id).?;
-        const base = cand.firstParent() orelse return error.CannotRebaseRoot;
-        if (!try self.isAncestor(base, onto)) return error.BaseNotOnTarget;
+    /// Replay every changeset after `base`, up to and including `tip`, on top of `onto`.
+    fn rebaseOnto(self: *Server, tip: Hash, base: ?Hash, onto: Hash) !RebaseResult {
+        var stack: std.ArrayList(*const Changeset) = .empty;
+        defer stack.deinit(self.backing);
+        var cur: ?Hash = tip;
+        while (!hash.optEql(cur, base)) {
+            const cs = self.meta.get(cur.?).?;
+            try stack.append(self.backing, cs);
+            cur = cs.firstParent();
+        }
+        var head = onto;
+        while (stack.pop()) |cs| {
+            switch (try self.replay(cs, head)) {
+                .ok => |id| head = id,
+                .conflict => |c| return .{ .conflict = c },
+            }
+        }
+        _ = self.rebases.fetchAdd(1, .monotonic);
+        return .{ .ok = head };
+    }
 
-        var touched = try self.changedSince(base, onto);
-        defer touched.deinit(self.backing);
-
+    /// Write one changeset again as a child of `onto`.
+    fn replay(self: *Server, cs: *const Changeset, onto: Hash) !RebaseResult {
+        const parent = cs.firstParent();
         var out: std.ArrayList(Change) = .empty;
         defer out.deinit(self.backing);
-        var merged_blobs: std.ArrayList([]u8) = .empty;
-        defer {
-            for (merged_blobs.items) |b| self.backing.free(b);
-            merged_blobs.deinit(self.backing);
-        }
 
-        for (cand.changes) |c| {
-            // Nobody else touched this path: carry the change over untouched.
-            if (!touched.contains(c.path)) {
+        for (cs.changes) |c| {
+            const base: ?Hash = if (parent) |p| try self.fileBlob(p, c.path) else null;
+            const ours = try self.fileBlob(onto, c.path);
+            // Nobody else changed this path: carry the change over untouched.
+            if (hash.optEql(base, ours)) {
                 try out.append(self.backing, c);
                 continue;
             }
-            // Both sides touched it: merge contents.
-            const base_c = try self.readFile(base, c.path);
-            const ours = try self.readFile(onto, c.path);
-            const theirs: ?[]const u8 = if (c.blob) |b| self.store.get(b).?.bytes else null;
-            const conflict: ConflictInfo = .{ .path = c.path, .kind = .content, .landed = onto, .attempted = cand_id };
+            if (hash.optEql(ours, c.blob)) continue; // Same change already landed.
 
-            if (theirs == null) {
-                if (ours == null) continue; // Already deleted upstream.
-                if (base_c != null and std.mem.eql(u8, ours.?, base_c.?)) {
-                    try out.append(self.backing, .{ .path = c.path, .op = .delete });
-                    continue;
-                }
-                _ = self.conflicts.fetchAdd(1, .monotonic);
-                var cf = conflict;
-                cf.kind = .delete_modify;
-                return .{ .conflict = cf };
-            }
-            if (ours == null) {
-                if (base_c == null) {
-                    try out.append(self.backing, .{ .path = c.path, .op = .add, .blob = c.blob });
-                    continue;
-                }
-                _ = self.conflicts.fetchAdd(1, .monotonic);
-                var cf = conflict;
-                cf.kind = .modify_delete;
-                return .{ .conflict = cf };
-            }
-
-            switch (try merge.merge3(self.backing, base_c orelse "", ours.?, theirs.?)) {
+            // Both sides changed it: merge contents.
+            var conflict: ConflictInfo = .{ .path = c.path, .kind = .content, .landed = onto, .attempted = cs.id };
+            const theirs = c.blob orelse {
+                conflict.kind = .delete_modify;
+                return .{ .conflict = conflict };
+            };
+            const ours_blob = ours orelse {
+                conflict.kind = .modify_delete;
+                return .{ .conflict = conflict };
+            };
+            const base_text = if (base) |b| try self.blobBytes(b) else "";
+            switch (try merge.merge3(self.backing, base_text, try self.blobBytes(ours_blob), try self.blobBytes(theirs))) {
                 .conflict => |m| {
-                    _ = self.conflicts.fetchAdd(1, .monotonic);
-                    var cf = conflict;
-                    cf.base_start = m.base_start;
-                    cf.base_end = m.base_end;
-                    return .{ .conflict = cf };
+                    conflict.base_start = m.base_start;
+                    conflict.base_end = m.base_end;
+                    return .{ .conflict = conflict };
                 },
                 .clean => |bytes| {
-                    try merged_blobs.append(self.backing, bytes);
+                    defer self.backing.free(bytes);
                     _ = self.clean_merges.fetchAdd(1, .monotonic);
-                    if (std.mem.eql(u8, bytes, ours.?)) continue; // Same edit already landed.
-                    const bh = try self.putBlob(bytes);
-                    try out.append(self.backing, .{ .path = c.path, .op = .modify, .blob = bh });
+                    const merged = try self.putBlob(bytes);
+                    if (hash.eql(merged, ours_blob)) continue; // Same edit already landed.
+                    try out.append(self.backing, .{ .path = c.path, .op = .modify, .blob = merged });
                 },
             }
         }
+        // Everything in it has landed already, so there is nothing left to write.
+        if (out.items.len == 0 and cs.changes.len > 0) return .{ .ok = onto };
 
-        _ = self.rebases.fetchAdd(1, .monotonic);
-        const id = try self.createChangeset(.{
+        const id = self.createChangeset(.{
             .parent = onto,
-            .author = cand.author,
-            .message = cand.message,
+            .author = cs.author,
+            .message = cs.message,
             .changes = out.items,
-        });
+        }) catch |err| switch (err) {
+            error.PathConflict => return .{ .conflict = .{
+                .path = try self.clashingPath(onto, out.items),
+                .kind = .file_directory,
+                .landed = onto,
+                .attempted = cs.id,
+            } },
+            else => return err,
+        };
         return .{ .ok = id };
+    }
+
+    /// The first added path that is a directory at `at`, or runs through a file there.
+    fn clashingPath(self: *Server, at: Hash, changes: []const Change) ![]const u8 {
+        const root = try self.rootTree(at);
+        for (changes) |c| {
+            if (c.op != .add) continue;
+            if (try tree.lookup(self.backing, &self.store, root, c.path) != null) return c.path;
+            var end: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, c.path, end, '/')) |s| : (end = s + 1) {
+                if (try self.fileBlob(at, c.path[0..s]) != null) return c.path;
+            }
+        }
+        return changes[0].path;
     }
 
     /// Undo a changeset by landing its inverse. The inverse is written on top
@@ -627,7 +773,7 @@ pub const Server = struct {
     }
 
     fn collect(self: *Server, gpa: Allocator, h: Hash, out: *std.ArrayList(Stored)) anyerror!void {
-        const obj = self.store.get(h) orelse return error.MissingObject;
+        const obj = (try self.store.get(h)) orelse return error.MissingObject;
         try out.append(gpa, .{ .hash = h, .object = obj });
         if (obj.kind != .tree) return;
         const entries = try tree.decode(self.backing, obj.bytes);
@@ -795,4 +941,201 @@ test "many agents landing at once all get in" {
         try testing.expect(std.mem.indexOf(u8, final, line) != null);
     }
     try testing.expectEqual(@as(u32, n), (try s.graphNode(head)).generation);
+}
+
+test "a stack of changesets lands together, rebased if main moved" {
+    const s = try Server.create(testing.allocator);
+    defer s.destroy();
+    // Two commits before the first landing.
+    const root = try commitFile(s, null, "seed", "f.txt", "1\n2\n3\n4\n5\n");
+    const base = try landOk(s, try commitFile(s, root, "seed", "g.txt", "g\n"));
+
+    const one = try commitFile(s, base, "a", "f.txt", "ONE\n2\n3\n4\n5\n");
+    const two = try commitFile(s, one, "a", "f.txt", "ONE\nTWO\n3\n4\n5\n");
+    _ = try landOk(s, try commitFile(s, base, "b", "f.txt", "1\n2\n3\n4\nFIVE\n"));
+    const head = try landOk(s, two);
+    try testing.expectEqualStrings("ONE\nTWO\n3\n4\nFIVE\n", (try s.readFile(head, "f.txt")).?);
+    try testing.expectEqual(@as(u32, 4), (try s.graphNode(head)).generation); // Both kept their own changeset.
+
+    // Landing it again changes nothing.
+    try testing.expect(hash.eql(head, try landOk(s, head)));
+    try testing.expectError(error.RefMissing, s.land("mian", two));
+
+    // If one changeset conflicts, main doesn't move.
+    const ok = try commitFile(s, base, "c", "new.txt", "new\n");
+    const clash = try commitFile(s, ok, "c", "f.txt", "uno\n2\n3\n4\n5\n");
+    try testing.expect(hash.eql(clash, (try s.land("main", clash)).conflict.attempted));
+    try testing.expect(hash.eql(head, s.resolve("main").?));
+}
+
+test "a file and a directory of the same name conflict" {
+    const s = try Server.create(testing.allocator);
+    defer s.destroy();
+    const base = try landOk(s, try commitFile(s, null, "seed", "f.txt", "x\n"));
+    _ = try landOk(s, try commitFile(s, base, "a", "lib/a.txt", "a\n"));
+    const before = s.stats().changesets;
+    const r = try s.land("main", try commitFile(s, base, "b", "lib", "b\n"));
+    try testing.expectEqual(ConflictKind.file_directory, r.conflict.kind);
+    try testing.expectEqualStrings("lib", r.conflict.path);
+    try testing.expectEqual(before + 1, s.stats().changesets); // The failed rebase left nothing behind.
+}
+
+test "a reopened server has the same history" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var base: Hash = undefined;
+    var head: Hash = undefined;
+    var root: ?Hash = undefined;
+    {
+        var disk: Disk = undefined;
+        const s = try Server.open(testing.allocator, io, tmp.dir, &disk, null);
+        defer disk.close();
+        defer s.destroy();
+        base = try landOk(s, try commitFile(s, null, "seed", "d/f.txt", "1\n2\n"));
+        head = try landOk(s, try commitFile(s, base, "a", "d/f.txt", "1\nTWO\n"));
+        root = try s.rootTree(head);
+    }
+    var disk: Disk = undefined;
+    const s = try Server.open(testing.allocator, io, tmp.dir, &disk, null);
+    defer disk.close();
+    defer s.destroy();
+    try testing.expect(hash.eql(head, s.resolve("main").?));
+    try testing.expect(hash.optEql(root, try s.rootTree(head)));
+    const lines = try s.blame(head, "d/f.txt");
+    try testing.expect(hash.eql(lines[0].origin, base));
+    try testing.expect(hash.eql(lines[1].origin, head));
+    _ = try landOk(s, try commitFile(s, head, "a", "d/g.txt", "new\n"));
+}
+
+/// A bucket in memory, shared by the servers in a test.
+const TestBucket = struct {
+    arena: Allocator,
+    mutex: Mutex = .{},
+    keys: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Fail this many writes after storing them, as a lost response would.
+    lose_replies: u32 = 0,
+
+    fn bucket(self: *TestBucket) persist.Bucket {
+        return .{ .ptr = self, .getFn = get, .sizeFn = size, .putFn = put };
+    }
+    fn get(ptr: *anyopaque, gpa: Allocator, key: []const u8) anyerror!?[]const u8 {
+        const self: *TestBucket = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return try gpa.dupe(u8, self.keys.get(key) orelse return null);
+    }
+    fn size(ptr: *anyopaque, key: []const u8) anyerror!?u64 {
+        const self: *TestBucket = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return (self.keys.get(key) orelse return null).len;
+    }
+    fn put(ptr: *anyopaque, key: []const u8, bytes: []const u8, if_absent: bool) anyerror!bool {
+        const self: *TestBucket = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (if_absent and self.keys.contains(key)) return false;
+        try self.keys.put(self.arena, try self.arena.dupe(u8, key), try self.arena.dupe(u8, bytes));
+        if (self.lose_replies > 0 and std.mem.startsWith(u8, key, "log/")) {
+            self.lose_replies -= 1;
+            return error.ConnectionReset;
+        }
+        return true;
+    }
+};
+
+test "servers sharing a bucket agree on one history" {
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var shared: TestBucket = .{ .arena = arena.allocator() };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirs: [3]std.Io.Dir = undefined;
+    for (&dirs, [_][]const u8{ "a", "b", "c" }) |*d, name| d.* = try tmp.dir.createDirPathOpen(io, name, .{});
+    defer for (dirs) |d| d.close(io);
+    var disks: [3]Disk = undefined;
+
+    // The first server starts on its own directory only, then moves to the bucket.
+    const seed = blk: {
+        const s = try Server.open(testing.allocator, io, dirs[0], &disks[0], null);
+        defer s.destroy();
+        defer disks[0].close();
+        const id = try s.createChangeset(.{ .parent = null, .author = "a", .message = "seed", .changes = &.{
+            .{ .path = "seed", .op = .add, .blob = try s.putBlob("seed\n") },
+        } });
+        break :blk (try s.land("main", id)).landed.id;
+    };
+    const a = try Server.open(testing.allocator, io, dirs[0], &disks[0], shared.bucket());
+    defer a.destroy();
+    defer disks[0].close();
+    const b = try Server.open(testing.allocator, io, dirs[1], &disks[1], shared.bucket());
+    defer b.destroy();
+    defer disks[1].close();
+    try testing.expect(hash.eql(seed, b.resolve("main").?));
+    try testing.expectEqualStrings("seed\n", (try b.readFile(seed, "seed")).?);
+
+    // Both land from several threads at once; nothing may be lost.
+    const Lander = struct {
+        fn run(s: *Server, base: Hash, n: usize, failed: *std.atomic.Value(u32)) void {
+            go(s, base, n) catch |err| {
+                std.debug.print("lander {d}: {s}\n", .{ n, @errorName(err) });
+                _ = failed.fetchAdd(1, .monotonic);
+            };
+        }
+        fn go(s: *Server, base: Hash, n: usize) !void {
+            for (0..5) |i| {
+                var buf: [32]u8 = undefined;
+                const path = try std.fmt.bufPrint(&buf, "f{d}-{d}", .{ n, i });
+                const id = try s.createChangeset(.{ .parent = base, .author = "t", .message = path, .changes = &.{
+                    .{ .path = path, .op = .add, .blob = try s.putBlob(path) },
+                } });
+                _ = (try s.land("main", id)).landed;
+            }
+        }
+    };
+    var failed: std.atomic.Value(u32) = .init(0);
+    var threads: [6]std.Thread = undefined;
+    for (&threads, 0..) |*t, n| t.* = try std.Thread.spawn(.{}, Lander.run, .{ if (n % 2 == 0) a else b, seed, n, &failed });
+    for (threads) |t| t.join();
+    try testing.expectEqual(@as(u32, 0), failed.load(.monotonic));
+
+    // A write that got through although its reply was lost is found again, not repeated.
+    const id = try a.createChangeset(.{ .parent = seed, .author = "a", .message = "late", .changes = &.{
+        .{ .path = "late", .op = .add, .blob = try a.putBlob("late") },
+    } });
+    _ = try a.land("main", id);
+    shared.lose_replies = 1;
+    try testing.expectError(error.ConnectionReset, a.revert("main", a.resolve("main").?, "a"));
+    const reverted = (try a.revert("main", a.resolve("main").?, "a")).landed.id;
+
+    // A server with an empty directory rebuilds the same state.
+    const c = try Server.open(testing.allocator, io, dirs[2], &disks[2], shared.bucket());
+    defer c.destroy();
+    defer disks[2].close();
+    try b.refresh();
+    for ([_]*Server{ a, b, c }) |s| {
+        try testing.expect(hash.eql(reverted, s.resolve("main").?));
+        try testing.expect(hash.optEql(try a.rootTree(reverted), try s.rootTree(reverted)));
+        for (0..6) |n| for (0..5) |i| {
+            var buf: [32]u8 = undefined;
+            const path = try std.fmt.bufPrint(&buf, "f{d}-{d}", .{ n, i });
+            try testing.expectEqualStrings(path, (try s.readFile(reverted, path)).?);
+        };
+        try testing.expect(try s.readFile(reverted, "late") == null);
+    }
+    try testing.expectEqual(disks[0].count, disks[2].count);
+
+    // A directory with another history must not be mixed in.
+    var other = try tmp.dir.createDirPathOpen(io, "other", .{});
+    defer other.close(io);
+    var disk: Disk = undefined;
+    {
+        const s = try Server.open(testing.allocator, io, other, &disk, null);
+        defer s.destroy();
+        defer disk.close();
+        _ = try s.createChangeset(.{ .parent = null, .author = "x", .message = "x", .changes = &.{} });
+    }
+    try testing.expectError(error.DifferentHistory, Server.open(testing.allocator, io, other, &disk, shared.bucket()));
 }

@@ -52,7 +52,7 @@ pub fn decode(gpa: Allocator, bytes: []const u8) ![]Entry {
 
 fn decodeStored(gpa: Allocator, store: *ObjectStore, h: ?Hash) ![]const Entry {
     const t = h orelse return &.{};
-    const obj = store.get(t) orelse return error.MissingObject;
+    const obj = (try store.get(t)) orelse return error.MissingObject;
     if (obj.kind != .tree) return error.NotATree;
     return try decode(gpa, obj.bytes);
 }
@@ -127,9 +127,11 @@ pub fn apply(gpa: Allocator, store: *ObjectStore, base: ?Hash, edits: []const Le
             }
         }
 
-        if (direct) |d| {
-            if (find(entries.items, name)) |k| _ = entries.orderedRemove(k);
-            if (d.blob) |bh| try entries.append(gpa, .{ .name = name, .kind = .blob, .hash = bh });
+        // Remove or replace a file first, so `name` can become a directory.
+        if (direct != null) {
+            if (find(entries.items, name)) |k| {
+                if (entries.items[k].kind == .blob) _ = entries.orderedRemove(k);
+            }
         }
         if (nested.items.len > 0) {
             var sub_base: ?Hash = null;
@@ -144,6 +146,11 @@ pub fn apply(gpa: Allocator, store: *ObjectStore, base: ?Hash, edits: []const Le
                 try entries.append(gpa, .{ .name = name, .kind = .tree, .hash = sub });
             }
         }
+        // Add a file last: whatever directory is still there has files in it.
+        if (direct) |d| if (d.blob) |bh| {
+            if (find(entries.items, name) != null) return error.PathConflict;
+            try entries.append(gpa, .{ .name = name, .kind = .blob, .hash = bh });
+        };
     }
 
     if (entries.items.len == 0) return null;
@@ -274,4 +281,20 @@ test "apply rewrites only the changed path" {
     try diffTrees(gpa, &store, root1, root2, "", &deltas);
     try std.testing.expectEqual(@as(usize, 1), deltas.items.len);
     try std.testing.expectEqualStrings("a/x.txt", deltas.items[0].path);
+}
+
+test "a file never silently replaces a directory" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var store: ObjectStore = .{ .arena = arena.allocator() };
+    const b = try store.put(.blob, "x\n");
+    const root = try apply(gpa, &store, null, &.{.{ .path = "a/x", .blob = b }});
+    try std.testing.expectError(error.PathConflict, apply(gpa, &store, root, &.{.{ .path = "a", .blob = b }}));
+
+    // Emptying the directory in the same change makes room, and so does the reverse.
+    const file = try apply(gpa, &store, root, &.{ .{ .path = "a", .blob = b }, .{ .path = "a/x", .blob = null } });
+    try std.testing.expectEqual(EntryKind.blob, (try lookup(gpa, &store, file, "a")).?.kind);
+    const dir = try apply(gpa, &store, file, &.{ .{ .path = "a", .blob = null }, .{ .path = "a/x", .blob = b } });
+    try std.testing.expect(hash.eql(dir.?, root.?));
 }

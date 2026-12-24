@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # Zig version comes from minimum_zig_version in build.zig.zon
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - run: zig fmt --check build.zig build.zig.zon src
+      - run: zig build test --summary all
+      - run: zig build run # also builds and installs the TUI
+      - run: sudo apt-get update && sudo apt-get install -y nfs-common
+      - run: sudo test/e2e.sh zig-out/bin/zap # root, to mount

@@ -18,6 +18,16 @@ pub fn build(b: *std.Build) void {
     run.step.dependOn(b.getInstallStep());
     b.step("run", "Run the end-to-end demo").dependOn(&run.step);
 
+    const cli = b.addExecutable(.{
+        .name = "zap",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    b.installArtifact(cli);
+
     const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
     const tui_mod = b.createModule(.{
         .root_source_file = b.path("src/tui.zig"),

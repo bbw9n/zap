@@ -1,21 +1,21 @@
 //! Zig 0.17 moved `Mutex` into `std.Io`, where every call needs an `Io`.
-//! Threading one through every store isn't worth it for an in-memory model,
-//! so this is a plain lock with the old `lock`/`unlock` shape.
+//! Locks here only need its futex, so this binds one and keeps the old
+//! `lock`/`unlock` shape. Waiters sleep, because a ref swap holds its lock
+//! while the log reaches the disk.
 
 const std = @import("std");
 
-// ponytail: spin-then-yield lock, fine for short critical sections; switch to std.Io.Mutex if threads ever block under contention.
 pub const Mutex = struct {
-    locked: std.atomic.Value(bool) = .init(false),
+    inner: std.Io.Mutex = .init,
+
+    const io = std.Io.Threaded.global_single_threaded.io();
 
     pub fn lock(m: *Mutex) void {
-        while (m.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.Thread.yield() catch std.atomic.spinLoopHint();
-        }
+        m.inner.lockUncancelable(io);
     }
 
     pub fn unlock(m: *Mutex) void {
-        m.locked.store(false, .release);
+        m.inner.unlock(io);
     }
 };
 

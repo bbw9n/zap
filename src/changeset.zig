@@ -63,11 +63,27 @@ pub fn computeId(
     return hash.of(.changeset, buf.items);
 }
 
+/// Paths come from other machines and end up on disk, so they must stay inside
+/// the checkout and out of its metadata. A newline would also corrupt the tree
+/// encoding.
+pub fn validatePath(path: []const u8) error{InvalidPath}!void {
+    if (std.mem.indexOfAny(u8, path, "\n\\\x00") != null) return error.InvalidPath;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or isReserved(part))
+            return error.InvalidPath;
+    }
+}
+
+/// Case-insensitive, because the filesystem may be.
+pub fn isReserved(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, ".zap") or std.ascii.eqlIgnoreCase(name, ".git");
+}
+
 pub fn validate(changes: []const Change) !void {
     for (changes, 0..) |c, i| {
         const p = c.path;
-        if (p.len == 0 or p[0] == '/' or p[p.len - 1] == '/' or std.mem.indexOf(u8, p, "//") != null)
-            return error.InvalidPath;
+        try validatePath(p);
         if ((c.op == .delete) != (c.blob == null)) return error.InvalidChange;
         if (i > 0 and !std.mem.lessThan(u8, changes[i - 1].path, p)) return error.ChangesNotSorted;
     }
@@ -90,4 +106,7 @@ test "validate rejects unsorted and malformed changes" {
     }));
     try std.testing.expectError(error.InvalidChange, validate(&.{.{ .path = "a", .op = .delete, .blob = b }}));
     try std.testing.expectError(error.InvalidPath, validate(&.{.{ .path = "/a", .op = .add, .blob = b }}));
+    for ([_][]const u8{ "", "a/", "a//b", "../a", "a/../b", "./a", "a\nb", ".zap/state", "x/.GIT/config" }) |p|
+        try std.testing.expectError(error.InvalidPath, validatePath(p));
+    try validatePath("a/..b/.gitignore");
 }

@@ -12,6 +12,15 @@ pub const cache = @import("cache.zig");
 pub const server = @import("server.zig");
 pub const client = @import("client.zig");
 pub const sync = @import("sync.zig");
+pub const wire = @import("wire.zig");
+pub const s3 = @import("s3.zig");
+pub const ignore = @import("ignore.zig");
+pub const persist = @import("persist.zig");
+pub const rpc = @import("rpc.zig");
+pub const cli = @import("cli.zig");
+pub const workspace = @import("workspace.zig");
+pub const mount = @import("mount.zig");
+pub const nfs = @import("nfs.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
